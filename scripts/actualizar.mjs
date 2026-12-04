@@ -25,7 +25,7 @@ const utcAMadrid = (iso, desfaseHoras = 0) => {
   return `${p.year}-${p.month}-${p.day}T${p.hour}:${p.minute}`;
 };
 // nombre en el SAIH (normalizado) -> nombre en el boletín del Ministerio (normalizado)
-const ALIAS = { "puerto vallehermoso": "pto vallehermoso", "torre abraham": "torre abrahan", "cornalvo": "cornalbo", "guadiloba caceres": "caceres guadiloba" };
+const ALIAS = { "esla": "ricobayo", "nuestra senora agavanzal": "agavanzal n s", "puerto vallehermoso": "pto vallehermoso", "torre abraham": "torre abrahan", "cornalvo": "cornalbo", "guadiloba caceres": "caceres guadiloba" };
 // ---------------------------------------------------------------- 1) Boletín semanal
 const SERVICIO = "https://services-eu1.arcgis.com/RvnYk1PBUJ9rrAuT/arcgis/rest/services/Embalses_Mapa/FeatureServer/0/query";
 const res = await fetch(`${SERVICIO}?${new URLSearchParams({ where: "1=1", outFields: "*", outSR: "4326", f: "json" })}`, { headers: UA });
@@ -78,28 +78,9 @@ try {
 // ---------------------------------------------------------------- 2) Lectores en directo
 // (El Ebro no está aquí: su SAIH no responde desde los servidores de GitHub, así que lo lee la propia web en el navegador del visitante.)
 // Cada lector devuelve [{ nombre, volumen, nmn, cota, cota_aliviadero, entrada, salida, fecha:"AAAA-MM-DDTHH:mm", url }]
+// (El Júcar tampoco: desde noviembre de 2026 su SAIH, saih.chj.es, exige una «comprobación de acceso» y rechaza las lecturas automáticas.
+//  No publica los datos en directo por otra vía, así que sus embalses muestran el boletín semanal. El lector antiguo está en el historial de git.)
 const lectores = {
-  async jucar() {
-    const url = "https://saih.chj.es/embalses";
-    const html = await (await fetch(url, { headers: UA })).text();
-    const filas = [...html.matchAll(/<tr><td class="text-nowrap pe-2">(EMBALSE[^<]+)<\/td>(.*?)<\/tr>/gs)];
-    const out = [];
-    for (const [, nombre, resto] of filas) {
-      const c = [...resto.matchAll(/<td[^>]*>(?:<span[^>]*>)?([^<]*)(?:<\/span>)?<\/td>/g)].map((m) => m[1].trim());
-      const ficha = resto.match(/href="(\/embalses\/\d+)"/)?.[1];
-      const f = c[1]?.match(/(\d\d)-(\d\d)-(\d{4}) (\d\d:\d\d)/);
-      if (!f) continue;
-      out.push({
-        nombre,
-        volumen: num(c[0]), nmn: num(c[2]), cota: num(c[3]), cota_aliviadero: num(c[4]),
-        entrada: num(c[5]), salida: num(c[6]),
-        fecha: `${f[3]}-${f[2]}-${f[1]}T${f[4]}`,
-        url: ficha ? `https://saih.chj.es${ficha}` : url,
-      });
-    }
-    return out;
-  },
-
   async guadalquivir() {
     // La web del SAIH es ASP.NET: hay que pedir cada zona con un "postback" del desplegable.
     const url = "https://www.chguadalquivir.es/saih/EmbalNiv.aspx";
@@ -176,30 +157,30 @@ const lectores = {
   },
 
   async duero() {
-    // SAIH Duero: la portada lista los embalses y cada uno tiene su ficha con la lectura en tiempo real
-    const base = "https://www.saihduero.es";
-    const txt = (h) => h.replace(/<script[\s\S]*?<\/script>|<style[\s\S]*?<\/style>/g, " ").replace(/<[^>]+>/g, " ").replace(/&nbsp;/g, " ").replace(/\s+/g, " ");
-    const lista = [...(await (await fetch(`${base}/situacion-embalses`, { headers: UA })).text()).matchAll(/<a href="(\/risr\/EM\d+)">([^<]+)<\/a>/g)].map((m) => ({ ruta: m[1], nombre: m[2].trim() }));
+    // SIRCA Duero (sustituyó a saihduero.es a finales de 2026): la tabla de embalses de la web sale de /api/reservoirs,
+    // con los embalses de la Confederación y los de gestión privada (Iberdrola, Endesa…).
+    const base = "https://sirca.chduero.es";
+    const r = await fetch(`${base}/api/reservoirs`, { headers: UA });
+    if (!r.ok) throw new Error(`SIRCA Duero respondió ${r.status}`);
+    const lista = await r.json();
+    // La capa del mapa de la misma web añade cota, cota máxima normal, coordenadas y una capacidad sin redondear. Es opcional.
+    const capa = new Map();
+    try {
+      const g = await (await fetch(`${base}/geoserver/intranet-mysql/ows?service=WFS&version=1.1.0&request=GetFeature&typename=intranet-mysql:INTRANET_TiempoRealEmbalses_duero&outputFormat=application/json`, { headers: UA })).json();
+      for (const f of g.features ?? []) capa.set(f.properties.id, f.properties);
+    } catch {}
     const out = [];
-    const una = async (e) => {
-      const t = txt(await (await fetch(base + e.ruta, { headers: UA })).text());
-      const f = t.match(/Última actualización:\s*(\d\d)\/(\d\d)\/(\d{4}) (\d\d:\d\d)/);
-      const cap = num(t.match(/Capacidad máxima\s+([\d.,]+)\s*hm3/)?.[1]);
-      const pct = num(t.match(/Porcentaje de volumen embalsado\s+([\d.,]+)\s*%/)?.[1]);
-      if (!f || cap == null || pct == null) return;
-      const utm = t.match(/Huso\s+(\d+)\s+X\s+([\d.]+)\s+Y\s+([\d.]+)/);
+    for (const e of lista) {
+      const volumen = e.volume?.value, f = String(e.lastUpdate ?? "").match(/^\d{4}-\d\d-\d\dT\d\d:\d\d/)?.[0];
+      if (volumen == null || !f) continue; // embalses sin sensor de volumen
+      const c = capa.get(e.id) ?? {};
       out.push({
-        nombre: e.nombre, volumen: redondea((pct * cap) / 100, 2), nmn: cap, porcentaje: pct,
-        cota: num(t.match(/Nivel\s+([\d.,]+)\s*m\.s\.n\.m/)?.[1]), cota_aliviadero: num(t.match(/Cota del nivel Máx\. normal\s+([\d.,]+)/)?.[1]),
-        entrada: num(t.match(/Caudal entrante\s+([\d.,]+)\s*m³\/s/)?.[1]), salida: num(t.match(/Caudal vertido\s+([\d.,]+)\s*m³\/s/)?.[1]),
-        fecha: `${f[3]}-${f[2]}-${f[1]}T${f[4]}`, url: base + e.ruta,
-        utm: utm ? { huso: +utm[1], x: parseFloat(utm[2].replace(/\./g, "")), y: parseFloat(utm[3].replace(/\./g, "")) } : null,
+        nombre: e.name, volumen, nmn: c.total ?? e.capacity?.value ?? null, porcentaje: c.data_3 ?? e.volumePercent?.value ?? null,
+        cota: c.data_1 ?? null, cota_aliviadero: c.hi_1 ?? null, salida: e.outflow?.value ?? null,
+        fecha: utcAMadrid(f), url: `${base}/fichas/${e.id}`,
+        utm: c.x && c.y && c.utm_zone ? { huso: c.utm_zone, x: c.x, y: c.y } : null,
       });
-    };
-    const cola = [...lista];
-    await Promise.all(Array.from({ length: 4 }, async () => { for (let e; (e = cola.shift()); ) {
-      for (let intento = 0; intento < 3; intento++) { try { await una(e); break; } catch { await new Promise((r) => setTimeout(r, 700 * (intento + 1))); } }
-    } }));
+    }
     return out;
   },
 
@@ -229,10 +210,11 @@ const lectores = {
   },
 };
 
-const fuentes = { jucar: "SAIH Júcar", guadalquivir: "SAIH Guadalquivir", tajo: "SAIH Tajo", duero: "SAIH Duero", guadiana: "SIRA Guadiana" };
+const fuentes = { guadalquivir: "SAIH Guadalquivir", tajo: "SAIH Tajo", duero: "SIRCA Duero", guadiana: "SIRA Guadiana" };
 const porNombre = new Map(embalses.map((e) => [norm(e.nombre), e]));
+const porCuenca = new Map(embalses.map((e) => [`${e.cuenca}|${norm(e.nombre)}`, e]));
 
-const CUENCA_DE = { jucar: "Júcar", guadalquivir: "Guadalquivir", tajo: "Tajo", duero: "Duero", guadiana: "Guadiana" };
+const CUENCA_DE = { guadalquivir: "Guadalquivir", tajo: "Tajo", duero: "Duero", guadiana: "Guadiana" };
 const hash = (s) => { let h = 7; for (const c of s) h = (h * 31 + c.charCodeAt(0)) >>> 0; return h; };
 // Coordenadas UTM (ETRS89/WGS84) -> latitud y longitud
 const utmALatLon = (x, y, huso) => {
@@ -251,11 +233,15 @@ const estado = {};
 // Si una fuente falla o llega vacía, se conserva su última lectura (la web indica su antigüedad) en vez de perder el dato en directo
 let previo = null;
 try { previo = JSON.parse(await readFile(join(DIR, "embalses.json"), "utf8")); } catch {}
+// …pero solo mientras sea más reciente que el boletín semanal (o tenga menos de 7 días en los embalses que no salen en él):
+// una lectura «en directo» más vieja que el dato semanal ya no aporta nada y taparía un dato mejor.
+const hace7dias = new Date(Date.now() - 7 * 864e5).toISOString().slice(0, 10);
 const conservaLecturas = (clave) => {
   let n = 0;
   for (const p of previo?.embalses ?? []) {
     if (p.vivo?.fuente !== fuentes[clave]) continue;
     let e = embalses.find((x) => x.id === p.id);
+    if (String(p.vivo.fecha).slice(0, 10) < (e?.fecha ?? hace7dias)) continue;
     if (!e) { if (!p.extra) continue; const { vivo, ...resto } = p; e = resto; embalses.push(e); }
     e.vivo = p.vivo; n++;
   }
@@ -271,10 +257,12 @@ for (const [clave, leer] of Object.entries(lectores)) {
       const ahora = utcAMadrid(new Date().toISOString().slice(0, 16));
       if (l.fecha > ahora) l.fecha = ahora; // algún SAIH tiene el reloj adelantado
       const n = norm(l.nombre);
-      let e = porNombre.get(ALIAS[n] ?? n);
+      // Primero en la cuenca del propio lector: hay nombres repetidos entre cuencas ("Castro" en el Duero y "El Castro" en el Tajo)
+      let e = porCuenca.get(`${CUENCA_DE[clave]}|${ALIAS[n] ?? n}`) ?? porNombre.get(ALIAS[n] ?? n);
       if (!e && n.length >= 4) { // "Tous" ↔ "Tous - La Ribera"
         const c = embalses.filter((x) => { const m = norm(x.nombre); return m.startsWith(n + " ") || n.startsWith(m + " "); });
-        if (c.length === 1) e = c[0];
+        const suyos = c.filter((x) => x.cuenca === CUENCA_DE[clave]);
+        if (suyos.length === 1) e = suyos[0]; else if (c.length === 1) e = c[0];
       }
       if (!e && l.volumen != null && !/azud|deriv|contraemb/i.test(l.nombre)) {
         // Embalse que el SAIH publica pero que no está en el boletín semanal (menos de 5 hm³): se añade solo con dato en directo
